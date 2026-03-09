@@ -1,0 +1,392 @@
+<!DOCTYPE html>
+<html lang="et">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Particle Sandbox</title>
+    <style>
+        body, html {
+            margin: 0;
+            padding: 0;
+            overflow: hidden;
+            background-color: #111;
+            color: white;
+            font-family: sans-serif;
+        }
+        canvas {
+            display: block;
+        }
+        #ui {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            background: rgba(0, 0, 0, 0.8);
+            padding: 15px;
+            border-radius: 8px;
+            border: 1px solid #333;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+            z-index: 10;
+        }
+        select, button, input[type="range"] {
+            background: #222;
+            color: #fff;
+            border: 1px solid #555;
+            padding: 5px;
+            border-radius: 4px;
+            cursor: pointer;
+        }
+        button:hover { background: #444; }
+    </style>
+</head>
+<body>
+
+<div id="ui">
+    <label>Режим кисти (Brush):</label>
+    <select id="brushMode">
+        <option value="spawn">Puistamine (Spawn)</option>
+        <option value="attract">Tõmbab ligi (Attract)</option>
+        <option value="repel">Tõukab eemale (Repel)</option>
+    </select>
+
+    <label>Материал (Material):</label>
+    <select id="materialType">
+        <option value="sand">Liiv (Sand)</option>
+        <option value="water">Vesi (Water)</option>
+        <option value="gas">Gaas (Gas)</option>
+    </select>
+
+    <label>Сила ветра (Wind Force): <span id="windVal">0</span></label>
+    <input type="range" id="wind" min="-0.5" max="0.5" step="0.05" value="0">
+
+    <button id="btnOrganize">Self-Organization (HELLO)</button>
+    
+    <div>
+        <input type="checkbox" id="chkHeatmap">
+        <label for="chkHeatmap">Heat Map (Termokaamera)</label>
+    </div>
+
+    <button id="btnFreeze">Aja peatamine (Time Freeze)</button>
+</div>
+
+<canvas id="sandbox"></canvas>
+
+<script>
+    const canvas = document.getElementById('sandbox');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    
+    // UI элементы
+    const brushModeSel = document.getElementById('brushMode');
+    const materialSel = document.getElementById('materialType');
+    const windSlider = document.getElementById('wind');
+    const windVal = document.getElementById('windVal');
+    const btnOrganize = document.getElementById('btnOrganize');
+    const chkHeatmap = document.getElementById('chkHeatmap');
+    const btnFreeze = document.getElementById('btnFreeze');
+
+    let width, height;
+    let particles = [];
+    let isPaused = false;
+    let isOrganizing = false;
+    
+    // Аудио контекст для генерации звуков столкновений (Collision Sound)
+    const AudioContext = window.AudioContext || window.webkitAudioContext;
+    let audioCtx;
+    let lastSoundTime = 0;
+
+    // Настройки мыши
+    const mouse = { x: -1000, y: -1000, isDown: false };
+
+    function resize() {
+        width = canvas.width = window.innerWidth;
+        height = canvas.height = window.innerHeight;
+    }
+    window.addEventListener('resize', resize);
+    resize();
+
+    // Инициализация аудио по первому клику (требование браузеров)
+    function initAudio() {
+        if (!audioCtx) {
+            audioCtx = new AudioContext();
+        }
+    }
+
+    // Класс частицы
+    class Particle {
+        constructor(x, y, type) {
+            this.x = x;
+            this.y = y;
+            this.vx = (Math.random() - 0.5) * 2;
+            this.vy = (Math.random() - 0.5) * 2;
+            this.type = type;
+            this.life = 600; // 10 секунд при 60 FPS (Life & Death)
+            this.maxLife = 600;
+            this.size = 3 + Math.random() * 2;
+            
+            // Целевые координаты для Self-Organization
+            this.targetX = null;
+            this.targetY = null;
+
+            if (type === 'sand') this.color = { r: 244, g: 164, b: 96 }; // Песок
+            if (type === 'water') this.color = { r: 64, g: 164, b: 223 }; // Вода
+            if (type === 'gas') this.color = { r: 200, g: 200, b: 200 }; // Газ
+        }
+
+        update(windForce) {
+            this.life--;
+
+            if (isOrganizing && this.targetX !== null) {
+                // Режим Self-Organization: частицы летят к своим местам
+                const dx = this.targetX - this.x;
+                const dy = this.targetY - this.y;
+                this.vx += dx * 0.005;
+                this.vy += dy * 0.005;
+                this.vx *= 0.9; // трение
+                this.vy *= 0.9;
+            } else {
+                // Обычная физика
+                // Гравитация в зависимости от материала (Material Types)
+                if (this.type === 'sand') this.vy += 0.2;
+                if (this.type === 'water') this.vy += 0.15;
+                if (this.type === 'gas') this.vy -= 0.05; // Газ летит вверх
+
+                // Ветер (Wind Force)
+                this.vx += windForce;
+
+                // Взаимодействие с мышью (Attract & Repel)
+                if (mouse.isDown) {
+                    const mode = brushModeSel.value;
+                    const dx = mouse.x - this.x;
+                    const dy = mouse.y - this.y;
+                    const dist = Math.sqrt(dx * dx + dy * dy);
+                    
+                    if (dist < 150) {
+                        const force = (150 - dist) / 150;
+                        if (mode === 'attract') {
+                            this.vx += (dx / dist) * force * 1.5;
+                            this.vy += (dy / dist) * force * 1.5;
+                        } else if (mode === 'repel') {
+                            this.vx -= (dx / dist) * force * 2;
+                            this.vy -= (dy / dist) * force * 2;
+                        }
+                    }
+                }
+
+                // Трение
+                this.vx *= 0.98;
+                this.vy *= 0.98;
+            }
+
+            this.x += this.vx;
+            this.y += this.vy;
+
+            // Столкновения с границами
+            if (this.y > height - this.size) {
+                this.y = height - this.size;
+                if (this.type === 'water') {
+                    // Вода растекается
+                    this.vx += (Math.random() - 0.5) * 4;
+                } else if (this.type === 'sand') {
+                    // Песок останавливается
+                    this.vx *= 0.5;
+                }
+                this.vy *= -0.3;
+                playSound(this.vy);
+            }
+            if (this.y < 0) {
+                this.y = 0;
+                this.vy *= -1;
+            }
+            if (this.x > width || this.x < 0) {
+                this.vx *= -1;
+                this.x = this.x < 0 ? 0 : width;
+            }
+        }
+
+        draw() {
+            // Тепловая карта (Heat Map)
+            if (chkHeatmap.checked) {
+                const alpha = this.life / this.maxLife;
+                ctx.fillStyle = `rgba(255, 50, 0, ${alpha * 0.3})`;
+                ctx.beginPath();
+                ctx.arc(this.x, this.y, this.size * 3, 0, Math.PI * 2);
+                ctx.fill();
+            } else {
+                // Обычная отрисовка
+                const alpha = Math.max(0, this.life / this.maxLife);
+                ctx.fillStyle = `rgba(${this.color.r}, ${this.color.g}, ${this.color.b}, ${alpha})`;
+                ctx.fillRect(this.x, this.y, this.size, this.size);
+            }
+        }
+    }
+
+    // Воспроизведение процедурного звука (Collision Sound)
+    function playSound(velocity) {
+        if (!audioCtx || Math.abs(velocity) < 1.5) return;
+        const now = audioCtx.currentTime;
+        if (now - lastSoundTime < 0.05) return; // Ограничение частоты звуков
+        
+        lastSoundTime = now;
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(100 + Math.random() * 200, now);
+        osc.frequency.exponentialRampToValueAtTime(0.01, now + 0.1);
+        
+        gain.gain.setValueAtTime(0.1, now);
+        gain.gain.exponentialRampToValueAtTime(0.01, now + 0.1);
+        
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        osc.start(now);
+        osc.stop(now + 0.1);
+    }
+
+    // Смешивание цветов (Color Fusion) - упрощенная проверка коллизий
+    function handleColorFusion() {
+        // Проверяем каждую 5-ю частицу для оптимизации производительности
+        for (let i = 0; i < particles.length; i+=5) {
+            for (let j = i + 1; j < particles.length; j+=5) {
+                const p1 = particles[i];
+                const p2 = particles[j];
+                const dx = p1.x - p2.x;
+                const dy = p1.y - p2.y;
+                if (dx * dx + dy * dy < 100) { // Если близко
+                    const newR = Math.floor((p1.color.r + p2.color.r) / 2);
+                    const newG = Math.floor((p1.color.g + p2.color.g) / 2);
+                    const newB = Math.floor((p1.color.b + p2.color.b) / 2);
+                    
+                    p1.color = p2.color = { r: newR, g: newG, b: newB };
+                }
+            }
+        }
+    }
+
+    // Создание формы слова (Self-Organization)
+    function organizeParticles() {
+        isOrganizing = !isOrganizing;
+        if (!isOrganizing) return;
+
+        // Рисуем текст на скрытом холсте, чтобы получить координаты пикселей
+        const tempCanvas = document.createElement('canvas');
+        tempCanvas.width = width;
+        tempCanvas.height = height;
+        const tCtx = tempCanvas.getContext('2d');
+        tCtx.fillStyle = 'white';
+        tCtx.font = 'bold 120px sans-serif';
+        tCtx.textAlign = 'center';
+        tCtx.textBaseline = 'middle';
+        tCtx.fillText('HELLO', width / 2, height / 2);
+
+        const imgData = tCtx.getImageData(0, 0, width, height).data;
+        const targets = [];
+        
+        // Сканируем пиксели с шагом 10 для поиска белых точек
+        for (let y = 0; y < height; y += 10) {
+            for (let x = 0; x < width; x += 10) {
+                const alpha = imgData[(y * width + x) * 4 + 3];
+                if (alpha > 128) targets.push({ x, y });
+            }
+        }
+
+        // Назначаем цели существующим частицам
+        particles.forEach(p => {
+            if (targets.length > 0) {
+                const target = targets[Math.floor(Math.random() * targets.length)];
+                p.targetX = target.x + (Math.random() - 0.5) * 10;
+                p.targetY = target.y + (Math.random() - 0.5) * 10;
+            }
+        });
+    }
+
+    // Слушатели событий
+    canvas.addEventListener('mousedown', (e) => {
+        initAudio();
+        mouse.isDown = true;
+        mouse.x = e.clientX;
+        mouse.y = e.clientY;
+    });
+    canvas.addEventListener('mousemove', (e) => {
+        mouse.x = e.clientX;
+        mouse.y = e.clientY;
+    });
+    window.addEventListener('mouseup', () => mouse.isDown = false);
+
+    windSlider.addEventListener('input', (e) => {
+        windVal.textContent = e.target.value;
+    });
+
+    btnFreeze.addEventListener('click', () => {
+        isPaused = !isPaused;
+        btnFreeze.textContent = isPaused ? 'Jätka (Resume)' : 'Aja peatamine (Time Freeze)';
+        if (!isPaused) animate();
+    });
+
+    btnOrganize.addEventListener('click', () => {
+        organizeParticles();
+        btnOrganize.textContent = isOrganizing ? 'Tühista (Cancel)' : 'Self-Organization (HELLO)';
+    });
+
+    chkHeatmap.addEventListener('change', () => {
+        if (chkHeatmap.checked) {
+            ctx.globalCompositeOperation = 'lighter';
+        } else {
+            ctx.globalCompositeOperation = 'source-over';
+        }
+    });
+
+    // Главный цикл анимации
+    function animate() {
+        if (isPaused) return;
+
+        // Полная очистка экрана без шлейфов
+        if (chkHeatmap.checked) {
+            ctx.fillStyle = '#000';
+        } else {
+            ctx.fillStyle = '#111'; // Жесткая заливка фоновым цветом
+        }
+        ctx.fillRect(0, 0, width, height);
+
+        const windForce = parseFloat(windSlider.value);
+        const currentMode = brushModeSel.value;
+        const currentMaterial = materialSel.value;
+
+        // Рождение частиц
+        if (mouse.isDown && currentMode === 'spawn') {
+            for (let i = 0; i < 5; i++) {
+                const offsetX = (Math.random() - 0.5) * 40;
+                const offsetY = (Math.random() - 0.5) * 40;
+                particles.push(new Particle(mouse.x + offsetX, mouse.y + offsetY, currentMaterial));
+            }
+        }
+
+        // Обновление и отрисовка
+        for (let i = particles.length - 1; i >= 0; i--) {
+            const p = particles[i];
+            p.update(windForce);
+            p.draw();
+
+            if (p.life <= 0) {
+                particles.splice(i, 1);
+            }
+        }
+
+        // Ограничение количества
+        if (particles.length > 1500) {
+            particles.splice(0, particles.length - 1500);
+        }
+
+        // Смешивание цветов
+        if (!isOrganizing && !chkHeatmap.checked) {
+            handleColorFusion();
+        }
+
+        requestAnimationFrame(animate);
+    }
+
+    animate();
+</script>
+</body>
+</html>
